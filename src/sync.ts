@@ -133,28 +133,40 @@ export function buildSyncOptionsFromEnv(env: NodeJS.ProcessEnv): SyncOptions {
   return { skipSummaries: env.EPISODIC_MEMORY_SKIP_SUMMARIES === '1' };
 }
 
-function copyIfNewer(src: string, dest: string): boolean {
-  // Ensure destination directory exists
+function archiveIsCurrent(srcStat: fs.Stats, dest: string): boolean {
+  if (!fs.existsSync(dest)) return false;
+  return fs.statSync(dest).mtimeMs >= srcStat.mtimeMs;
+}
+
+// Copies the source into the archive (temp file and rename), stamped with the
+// source mtime the walk saw: harnesses without per-message timestamps (Cursor
+// agent transcripts) fall back to the file's mtime, and a source that grows
+// after the walk still looks newer than its copy. Rounded up to a whole
+// millisecond: utimes can't always represent the source's sub-millisecond
+// precision, and a copy even fractionally older would be copied again on every
+// sync. A filesystem that refuses the stamp still gets the copy; the stamp
+// error is returned for the caller to report.
+function copyToArchive(src: string, dest: string, srcStat: fs.Stats): unknown {
   const destDir = path.dirname(dest);
   if (!fs.existsSync(destDir)) {
     fs.mkdirSync(destDir, { recursive: true });
   }
 
-  // Check if destination exists and is up-to-date
-  if (fs.existsSync(dest)) {
-    const srcStat = fs.statSync(src);
-    const destStat = fs.statSync(dest);
-    if (destStat.mtimeMs >= srcStat.mtimeMs) {
-      return false; // Dest is current, skip
+  const tempDest = dest + '.tmp.' + process.pid;
+  let stampError: unknown = null;
+  const stamp = (target: string) => {
+    try {
+      fs.utimesSync(target, srcStat.atimeMs / 1000, Math.ceil(srcStat.mtimeMs) / 1000);
+    } catch (error) {
+      stampError = error;
     }
-  }
-
+  };
   // Atomic copy: temp file + rename. On Windows the rename throws (EPERM/EBUSY) while
   // another process has the destination open; retry, then fall back to a direct copy,
   // and always remove the temp file so a failure never leaves a full copy behind.
-  const tempDest = dest + '.tmp.' + process.pid;
   try {
     fs.copyFileSync(src, tempDest);
+    stamp(tempDest);
     for (let attempt = 0; ; attempt++) {
       try {
         fs.renameSync(tempDest, dest); // Atomic on same filesystem
@@ -162,6 +174,7 @@ function copyIfNewer(src: string, dest: string): boolean {
       } catch (error) {
         if (attempt >= RENAME_RETRIES) {
           fs.copyFileSync(src, dest);
+          stamp(dest);
           break;
         }
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100 * (attempt + 1));
@@ -170,15 +183,7 @@ function copyIfNewer(src: string, dest: string): boolean {
   } finally {
     fs.rmSync(tempDest, { force: true });
   }
-
-  // Preserve source mtime: harnesses without per-message timestamps (Cursor
-  // agent transcripts) fall back to file mtime. Round up to the next whole
-  // millisecond — utimes can't always represent the source's sub-millisecond
-  // precision, and a dest mtime even fractionally older would defeat the
-  // skip-if-current check above on every subsequent sync.
-  const srcStat = fs.statSync(src);
-  fs.utimesSync(dest, srcStat.atimeMs / 1000, Math.ceil(srcStat.mtimeMs) / 1000);
-  return true;
+  return stampError;
 }
 
 export function extractSessionIdFromPath(filePath: string): string | null {
@@ -214,6 +219,26 @@ export async function syncConversations(
   const filesToIndex: string[] = [];
   const filesToSummarize: Array<{ path: string; sessionId: string | undefined }> = [];
 
+  // The index database records each copy the walk makes until its index
+  // attempt ends, so a sync stopped part-way leaves the rest for the next sync.
+  // Loaded inside the try: a database that cannot load or open must not stop
+  // the walk from archiving.
+  let index: { db: import('better-sqlite3').Database; dbModule: typeof import('./db.js') } | null = null;
+  let pendingIndex = new Set<string>();
+  if (!options.skipIndex) {
+    try {
+      const dbModule = await import('./db.js');
+      const db = dbModule.initDatabase();
+      index = { db, dbModule };
+      pendingIndex = dbModule.listIndexPending(db);
+    } catch (error) {
+      result.errors.push({
+        file: '(index database)',
+        error: `Index database unavailable; this run indexes nothing and later syncs will not index the conversations it archives (run \`episodic-memory index --cleanup\` once the database opens): ${error instanceof Error ? error.message : String(error)}`
+      });
+    }
+  }
+
   // Walk source directory
   const projects = fs.readdirSync(sourceDir);
   const excludedProjects = getExcludedProjects();
@@ -244,15 +269,34 @@ export async function syncConversations(
           continue;
         }
 
-        const wasCopied = copyIfNewer(srcFile, destFile);
-        if (wasCopied) {
+        const srcStat = fs.statSync(srcFile);
+        if (!archiveIsCurrent(srcStat, destFile)) {
+          if (index) {
+            try {
+              index.dbModule.markIndexPending(index.db, destFile); // before the copy can look current
+            } catch (error) {
+              result.errors.push({
+                file: srcFile,
+                error: `Index progress not recorded; if this sync stops before indexing this file, later syncs will not index it (\`episodic-memory index --cleanup\` will): ${error instanceof Error ? error.message : String(error)}`
+              });
+            }
+          }
+          const stampError = copyToArchive(srcFile, destFile, srcStat);
           result.copied++;
           filesToIndex.push(destFile);
+          if (stampError) {
+            result.errors.push({
+              file: srcFile,
+              error: `Archive copy kept its copy time (Cursor transcripts fall back to it): ${stampError instanceof Error ? stampError.message : String(stampError)}`
+            });
+          }
         } else {
           result.skipped++;
+          // Archived by an earlier sync that stopped before indexing it.
+          if (pendingIndex.has(destFile)) filesToIndex.push(destFile);
         }
 
-        // Check if this file needs a summary (whether newly copied or existing).
+        // Check if this file needs a summary (whether new, changed or already archived).
         // shouldQueueForSummary skips files that already have a real summary or
         // an empty zero-exchange sentinel, and retries stale error sentinels (#96).
         if (!options.skipSummaries) {
@@ -275,8 +319,8 @@ export async function syncConversations(
     }
   }
 
-  // Index copied files (unless skipIndex is set)
-  if (!options.skipIndex && filesToIndex.length > 0) {
+  // Index the files the walk copied or recorded as pending (unless skipIndex is set)
+  if (!options.skipIndex && index && filesToIndex.length > 0) {
     const { parseConversation } = await import('./parser.js');
 
     // Load the embedding backend first. It can fail on hosts where sharp's
@@ -302,11 +346,9 @@ export async function syncConversations(
       );
     }
 
-    if (embeddings) {
-      const { initDatabase, insertExchange } = await import('./db.js');
+    if (embeddings && index) {
+      const { db: indexDb, dbModule: { insertExchange, clearIndexPending } } = index;
       const { generateExchangeEmbedding } = embeddings;
-
-      const db = initDatabase();
 
       const maxMessageBytes = getMaxMessageBytes();
       let oversizeSkipped = 0;
@@ -315,14 +357,14 @@ export async function syncConversations(
         try {
           // Check for DO NOT INDEX marker
           if (shouldSkipConversation(file)) {
-            continue; // Skip indexing but file is already copied
+            continue; // Skip indexing; the finally clause still clears its pending record
           }
 
           // High-water mark: index exchanges past the last line we've already
           // covered. Transcript JSONLs are append-only, so MAX(line_end) tells
           // us where to resume — without this, a grown transcript re-embeds
           // every exchange on every sync (#152). Ported from indexer.ts.
-          const hw = db.prepare(
+          const hw = indexDb.prepare(
             'SELECT COALESCE(MAX(line_end), 0) as maxLine FROM exchanges WHERE archive_path = ?'
           ).get(file) as { maxLine: number };
           const maxIndexedLine = hw.maxLine;
@@ -347,7 +389,7 @@ export async function syncConversations(
               exchange.assistantMessage,
               toolNames
             );
-            insertExchange(db, exchange, embedding, toolNames);
+            insertExchange(indexDb, exchange, embedding, toolNames);
           }
 
           result.indexed++;
@@ -356,16 +398,23 @@ export async function syncConversations(
             file,
             error: error instanceof Error ? error.message : String(error)
           });
+        } finally {
+          try {
+            clearIndexPending(indexDb, file);
+          } catch (error) {
+            result.errors.push({ file, error: error instanceof Error ? error.message : String(error) });
+          }
         }
       }
 
       if (oversizeSkipped > 0) {
         console.log(`  Skipped ${oversizeSkipped} oversize exchange(s) (> ${maxMessageBytes} bytes; set EPISODIC_MEMORY_MAX_MESSAGE_BYTES to change) — likely embedded-transcript payloads (#139)`);
       }
-
-      db.close();
     }
   }
+  // Copies not indexed this run (embedding backend unavailable) keep their
+  // pending record, so a later sync indexes them.
+  index?.db.close();
 
   // Generate summaries for files that need them
   if (!options.skipSummaries && filesToSummarize.length > 0) {
