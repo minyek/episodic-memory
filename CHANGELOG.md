@@ -11,6 +11,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Native database installs now use the N-API-based `better-sqlite3` 13.x line, so switching Node versions no longer leaves an ABI-specific binding behind. This also avoids a Node 24.19-24.21 cleanup-hook crash caused by rebuilding the old 12.x addon from source. Install verification now performs a real sqlite-vec write and nearest-neighbor query, and the MCP integration test covers text search, vector search, and reading the returned archive.
 
+## [1.6.4] - 2026-12-03
+
+Fork release: upstream fixes since 1.6.0, on top of the fork's earlier changes.
+
+### Fixed
+
+- Archive copies no longer leave a stray `.tmp` file behind when the final rename fails, and conversations archived but missing from the index are now indexed.
+- A subagent's session is no longer resumed to write its summary, and a summary reply that is not a summary is rejected instead of saved.
+- Messages the harness injects (Claude `isMeta` lines, Codex wrappers) no longer split one exchange into two, and current OMP sessions are indexed.
+- Installs fetch runtime dependencies only, a missing dependency is repaired by the sync and dispatcher commands, and the sync takes its single-instance lock before reading the opencode database.
+
 ## [1.6.3] - 2026-11-18
 
 Fork release: a long outage of the Claude API no longer uses up conversations' summary attempts.
